@@ -8,7 +8,7 @@
  *    (e.g. pi-subagents waking the agent when a background run completes)
  *  - maintain a live "working…" status message while a run is active
  *  - bridge extension UI dialogs to chat (buttons / next-message answers)
- *  - gateway commands: !stop !new !status !model !thinking !compact !restart !later !cancel
+ *  - gateway commands: !stop !new !status !model !thinking !prompt !compact !restart !later !cancel
  *
  * Chat-platform specifics live behind the ChatSink interface (see slack.ts).
  */
@@ -32,6 +32,10 @@ import {
 } from "./format.ts";
 import type { Logger } from "./log.ts";
 import { PiRpc, type RpcRecord } from "./pi-rpc.ts";
+import type { StateStore } from "./state.ts";
+
+/** Where a binding's `!prompt` text is kept (the gateway's StateStore). */
+export type BindingPromptStore = Pick<StateStore, "bindingPromptFile" | "bindingPromptText" | "setBindingPrompt" | "clearBindingPrompt">;
 
 export interface PostOptions {
   threadTs?: string;
@@ -88,6 +92,8 @@ export interface SessionOptions {
   sink: ChatSink;
   sessionFile?: string;
   onSessionFile: (sessionFile: string | undefined) => void;
+  /** Extra system prompt for this binding, keyed by `key`; read on every pi spawn. */
+  bindingPrompts: BindingPromptStore;
   env: NodeJS.ProcessEnv;
   log: Logger;
   /** Override for tests. */
@@ -143,6 +149,8 @@ interface Dialog {
 const MAX_CRASHES = 5;
 const HEALTHY_UPTIME_MS = 10 * 60_000;
 const ACK_EMOJI = "eyes";
+/** `!prompt` shows at most this much of the stored text (a Slack message caps near 40k). */
+const MAX_PROMPT_DISPLAY = 3_000;
 /** Outbound file size limit, symmetric with the inbound download limit. */
 export const MAX_UPLOAD = 100 * 1024 * 1024;
 
@@ -154,6 +162,7 @@ export const HELP = [
   "• `!later <text>` — queue a follow-up for after the current run (plain messages steer)",
   "• `!model [provider/id]` — show or switch the model",
   "• `!thinking <level>` — off, minimal, low, medium, high, xhigh, max",
+  "• `!prompt [text | --clear]` — show, set or clear extra system prompt instructions for this channel (restarts pi)",
   "• `!compact [instructions]` — compact the conversation context",
   "• `!restart` — restart the pi process (same session)",
   "• `!cancel` — dismiss a pending question from an extension",
@@ -248,6 +257,10 @@ export class BindingSession {
     if (binding.thinking) args.push("--thinking", binding.thinking);
     if (binding.tools) args.push("--tools", binding.tools);
     if (config.pi.appendSystemPrompt) args.push("--append-system-prompt", config.pi.appendSystemPrompt);
+    // pi accepts the flag more than once and joins the values with blank lines, so the
+    // binding's `!prompt` text layers on top of the global prompt instead of replacing it.
+    const bindingPrompt = this.opts.bindingPrompts.bindingPromptFile(this.key);
+    if (bindingPrompt) args.push("--append-system-prompt", bindingPrompt);
     args.push(...config.pi.args);
     return args;
   }
@@ -333,6 +346,13 @@ export class BindingSession {
         this.scheduleRestart("restart failed", `\n\`\`\`\n${e.message.slice(-1500)}\n\`\`\``);
       });
     }, delay);
+  }
+
+  /** Stop and respawn pi; `--session` resumes the same session file. */
+  private async restartPi(): Promise<void> {
+    await this.stop();
+    this.crashes = 0;
+    await this.ensureStarted();
   }
 
   async stop(): Promise<void> {
@@ -478,10 +498,11 @@ export class BindingSession {
           return;
         case "restart":
           await reply(":arrows_counterclockwise: restarting pi…");
-          await this.stop();
-          this.crashes = 0;
-          await this.ensureStarted();
+          await this.restartPi();
           await reply(`:white_check_mark: pi restarted (${this.describeModel()}).`);
+          return;
+        case "prompt":
+          await this.bindingPromptCommand(arg, msg.userId, reply);
           return;
       }
 
@@ -555,6 +576,36 @@ export class BindingSession {
       this.log.warn("command failed", { command: name, error: e });
       await reply(`:x: \`!${name}\` failed: ${(e as Error).message}`);
     }
+  }
+
+  /**
+   * `!prompt` (show), `!prompt <text>` (set), `!prompt --clear`. pi takes the system prompt
+   * only as a CLI flag (no RPC changes it), so set and clear restart pi on the same session.
+   */
+  private async bindingPromptCommand(arg: string, userId: string, reply: (text: string) => Promise<unknown>): Promise<void> {
+    const store = this.opts.bindingPrompts;
+    if (!arg) {
+      const text = store.bindingPromptText(this.key);
+      if (!text) {
+        await reply("No extra system prompt for this channel. Set one with `!prompt <text>`.");
+        return;
+      }
+      const shown = text.length > MAX_PROMPT_DISPLAY ? `${text.slice(0, MAX_PROMPT_DISPLAY)}\n… (${text.length} characters in total)` : text;
+      await reply(`*Extra system prompt for this channel*\n\`\`\`\n${shown}\n\`\`\``);
+      return;
+    }
+    if (arg === "--clear") {
+      if (!store.clearBindingPrompt(this.key)) {
+        await reply("No extra system prompt to clear.");
+        return;
+      }
+      await reply(":wastebasket: Extra system prompt cleared; restarting pi to apply it…");
+    } else {
+      store.setBindingPrompt(this.key, arg, userId);
+      await reply(":memo: Extra system prompt saved; restarting pi to apply it…");
+    }
+    await this.restartPi();
+    await reply(`:white_check_mark: pi restarted (${this.describeModel()}).`);
   }
 
   private async resolveModel(rpc: PiRpc, arg: string): Promise<PiModel | undefined> {

@@ -133,6 +133,32 @@ describe("Gateway", () => {
     assert.deepEqual(toolsValues(await argvIn(gateway, platform, "C7")), ["read"]);
   });
 
+  it("keeps !prompt per channel, keyed like sessions, across a gateway restart", async () => {
+    const appendValues = (argv: string[]) => argv.flatMap((a, i) => (a === "--append-system-prompt" ? [argv[i + 1]] : []));
+    const first = setup();
+    for (const channelId of ["C8", "C9"]) {
+      await first.gateway.handle(event({ channelId, channelType: "channel", text: `!bind ${tempDir("psg-repo-")}` }));
+    }
+    await first.gateway.handle(event({ channelId: "C8", channelType: "channel", text: "!prompt Only for C8." }));
+    await waitFor(() => first.platform.sinkFor("C8").texts("notice").some((t) => t.includes("pi restarted")), 5_000, "prompt applied");
+    const file = first.state.bindingPromptFile("ch:C8");
+    assert.ok(file, "stored under the session key ch:C8");
+    assert.deepEqual(Object.keys(first.state.bindingPrompts), ["ch:C8"]);
+    assert.deepEqual(appendValues(await argvIn(first.gateway, first.platform, "C8")), [file]);
+    assert.deepEqual(appendValues(await argvIn(first.gateway, first.platform, "C9")), [], "C9 is unaffected");
+    await first.gateway.shutdown();
+
+    const state = new StateStore(first.config.stateDir, quietLog);
+    const platform = new FakePlatform();
+    const gateway = new Gateway({ config: first.config, state, platform, log: quietLog, env: first.env });
+    gateways.push(gateway);
+    await gateway.resumeAll();
+    const argv = await argvIn(gateway, platform, "C8");
+    assert.ok(argv.includes("--session"), "resumed the stored session");
+    assert.deepEqual(appendValues(argv), [file]);
+    assert.deepEqual(appendValues(await argvIn(gateway, platform, "C9")), []);
+  });
+
   it("downloads attachments and lists their paths in the prompt", async () => {
     const { gateway, platform } = setup();
     await gateway.handle(event({ text: "see file", files: [{ id: "F1", name: "notes.txt", mimeType: "text/plain", size: 10, url: "https://files/x" }] }));

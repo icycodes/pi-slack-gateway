@@ -48,7 +48,10 @@ flowchart LR
 - **Extension dialogs**: `select`/`confirm` become buttons; `input`/`editor` are answered
   by your next message.
 - **Commands**: `!help`, `!status`, `!stop`, `!new`, `!later`, `!model`, `!thinking`,
-  `!compact`, `!restart`, `!cancel`, and in channels `!bind <path>` / `!unbind`.
+  `!prompt`, `!compact`, `!restart`, `!cancel`, and in channels `!bind <path>` / `!unbind`.
+- **Per-channel instructions**: `!prompt <text>` adds instructions to one channel's (or
+  DM's) system prompt, on top of the manager prompt (see
+  [Per-channel instructions](#per-channel-instructions-prompt)).
 
 ## Requirements
 
@@ -141,7 +144,7 @@ code.
 | `pi.appendSystemPrompt` | `prompts/manager.md` | file appended to pi's system prompt; `null` disables |
 | `notify` | `"warnings"` | which extension notifications reach Slack: `all`, `warnings`, `none` |
 | `statusDelayMs` / `statusIntervalMs` | `4000` / `5000` | when to show the live status message, and how often to edit it |
-| `stateDir` | `~/.local/state/pi-slack-gateway` | `state.json` (bindings, session pointers) and the attachment inbox |
+| `stateDir` | `~/.local/state/pi-slack-gateway` | `state.json` (bindings, session pointers), `!prompt` texts (`prompts/`) and the attachment inbox |
 
 pi itself is configured as usual (`~/.pi/agent`, project `.pi/`); the gateway does not
 change models unless a binding sets `model`/`thinking`. It does restrict tools by default
@@ -194,6 +197,30 @@ static entry takes precedence over a `!bind` binding for the same channel, and `
 > `dm`, channel and `!bind` bindings had `bash`/`edit`/`write`. If a binding relied on
 > working directly, add `"tools": null` to it in `config.json` (for a `!bind` channel, as
 > a static `channels` entry) and restart the gateway.
+
+### Per-channel instructions (`!prompt`)
+
+`!prompt` gives one binding (a channel, or your DM) extra system prompt instructions,
+set from Slack and kept across gateway restarts, `!restart` and `!new`:
+
+| command | effect |
+|---|---|
+| `!prompt <text>` | set (or replace) this binding's instructions, then restart pi |
+| `!prompt` | show this binding's instructions, if any |
+| `!prompt --clear` | remove them, then restart pi |
+
+pi takes the system prompt only as a command-line flag (no RPC changes it), so setting
+or clearing restarts this binding's pi process, like `!restart`: the session is resumed
+with `--session`, so the conversation is kept, but a run in progress is stopped. The text
+is passed as a second `--append-system-prompt` after `pi.appendSystemPrompt`, so it is
+added to the manager prompt, not a replacement for it. Other channels are not affected.
+It does not reach subagents: they run in their own pi processes with their own prompts.
+
+The text is stored in `<stateDir>/prompts/<binding>.md` (mode 0600, e.g. `ch_C0123456789.md`
+or `dm_U0123456789.md`) and recorded in `state.json` under `bindingPrompts`, keyed like the
+session pointers (`ch:<channel ID>`, `dm:<user ID>`). pi gets the file path, not the text,
+on its command line. `!unbind` keeps it, so binding the channel again restores it; use
+`!prompt --clear` first to drop it.
 
 ## Sending files to Slack
 

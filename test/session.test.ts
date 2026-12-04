@@ -2,32 +2,38 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { BindingOptions } from "../src/config.ts";
+import type { BindingOptions, GatewayConfig } from "../src/config.ts";
 import { BindingSession, formatCostLine } from "../src/session.ts";
-import { FakeSink, quietLog, tempDir, testConfig, testEnv, waitFor } from "./helpers.ts";
+import { StateStore } from "../src/state.ts";
+import { FAKE_PI, FakeSink, quietLog, tempDir, testConfig, testEnv, waitFor } from "./helpers.ts";
 
 const sessions: BindingSession[] = [];
 
-function makeSession(overrides: { sessionFile?: string; onSessionFile?: (f?: string) => void; cwd?: string; tools?: string; binding?: BindingOptions } = {}) {
+function makeSession(
+  overrides: { sessionFile?: string; onSessionFile?: (f?: string) => void; cwd?: string; tools?: string; binding?: BindingOptions; config?: GatewayConfig; state?: StateStore } = {},
+) {
   const sink = new FakeSink();
   const files: (string | undefined)[] = [];
+  const config = overrides.config ?? testConfig();
+  const state = overrides.state ?? new StateStore(config.stateDir, quietLog);
   const session = new BindingSession({
     key: "ch:CTEST",
     label: "slack #test",
     binding: overrides.binding ?? { cwd: overrides.cwd ?? tempDir(), ...(overrides.tools ? { tools: overrides.tools } : {}) },
-    config: testConfig(),
+    config,
     sink,
     sessionFile: overrides.sessionFile,
     onSessionFile: (f) => {
       files.push(f);
       overrides.onSessionFile?.(f);
     },
+    bindingPrompts: state,
     env: testEnv(),
     log: quietLog,
     restartBackoffMs: () => 20,
   });
   sessions.push(session);
-  return { session, sink, files };
+  return { session, sink, files, state };
 }
 
 const msg = (text: string, ts = "1.0001", threadTs?: string) => ({ userId: "U111", text, ts, threadTs });
@@ -123,6 +129,69 @@ describe("BindingSession", () => {
       const argv = await argvFor(config.channels.CTEST!);
       assert.deepEqual(toolsValues(argv), []);
       assert.ok(!argv.includes(""));
+    });
+  });
+
+  describe("!prompt", () => {
+    const appendValues = (argv: string[]) => argv.flatMap((a, i) => (a === "--append-system-prompt" ? [argv[i + 1]] : []));
+    /** Send "argv" and return the fake pi's argv from the next reply. */
+    const argvOf = async (session: BindingSession, sink: FakeSink, ts: string): Promise<string[]> => {
+      const before = sink.texts("markdown").length;
+      await session.handleMessage(msg("argv", ts));
+      return JSON.parse(await waitFor(() => sink.texts("markdown")[before], 5_000, "argv reply")) as string[];
+    };
+    const withGlobalPrompt = () => {
+      const managerPrompt = join(tempDir(), "manager.md");
+      writeFileSync(managerPrompt, "global manager prompt");
+      return { managerPrompt, config: testConfig({ pi: { command: FAKE_PI, appendSystemPrompt: managerPrompt } }) };
+    };
+
+    it("adds a second --append-system-prompt after the global one instead of replacing it", async () => {
+      const { managerPrompt, config } = withGlobalPrompt();
+      const state = new StateStore(config.stateDir, quietLog);
+      const file = state.setBindingPrompt("ch:CTEST", "per-channel rules", "U111");
+      const { session, sink } = makeSession({ config, state });
+      assert.deepEqual(appendValues(await argvOf(session, sink, "1.0001")), [managerPrompt, file]);
+    });
+
+    it("sets, shows and clears the binding's prompt, restarting pi on the same session", async () => {
+      const { managerPrompt, config } = withGlobalPrompt();
+      const { session, sink, files, state } = makeSession({ config });
+      assert.deepEqual(appendValues(await argvOf(session, sink, "1.0001")), [managerPrompt]);
+
+      await session.handleMessage(msg("!prompt", "1.0002"));
+      assert.match(sink.texts("notice").at(-1) ?? "", /No extra system prompt/);
+
+      await session.handleMessage(msg("!prompt Answer in French.\nBe brief.", "1.0003"));
+      assert.match(sink.texts("notice").at(-1) ?? "", /pi restarted/);
+      const file = state.bindingPromptFile("ch:CTEST")!;
+      assert.equal(state.bindingPromptText("ch:CTEST"), "Answer in French.\nBe brief.");
+      const argv = await argvOf(session, sink, "1.0004");
+      assert.deepEqual(appendValues(argv), [managerPrompt, file]);
+      assert.ok(argv.includes("--session"), "restart resumes the session");
+      assert.equal(new Set(files).size, 1, "session file unchanged across the restart");
+
+      await session.handleMessage(msg("!prompt", "1.0005"));
+      assert.ok(sink.texts("notice").at(-1)?.includes("Answer in French.\nBe brief."));
+
+      await session.handleMessage(msg("!new", "1.0006"));
+      await waitFor(() => sink.texts("notice").some((t) => t.includes("new session")));
+      assert.deepEqual(appendValues(await argvOf(session, sink, "1.0007")), [managerPrompt, file], "kept after !new");
+      await session.handleMessage(msg("!restart", "1.0008"));
+      assert.deepEqual(appendValues(await argvOf(session, sink, "1.0009")), [managerPrompt, file], "kept after !restart");
+
+      await session.handleMessage(msg("!prompt --clear", "1.0010"));
+      assert.match(sink.texts("notice").at(-1) ?? "", /pi restarted/);
+      assert.equal(state.bindingPromptFile("ch:CTEST"), undefined);
+      assert.deepEqual(appendValues(await argvOf(session, sink, "1.0011")), [managerPrompt]);
+      await session.handleMessage(msg("!prompt --clear", "1.0012"));
+      assert.match(sink.texts("notice").at(-1) ?? "", /No extra system prompt to clear/);
+    });
+
+    it("is the only --append-system-prompt when the global prompt is disabled", async () => {
+      const { session, sink, state } = makeSession();
+      const file = state.setBindingPrompt("ch:CTEST", "only me", "U111");
+      assert.deepEqual(appendValues(await argvOf(session, sink, "1.0001")), [file]);
     });
   });
 

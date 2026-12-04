@@ -8,10 +8,14 @@
  * buttons are answered with `#<n>` (e.g. `#0` picks the first option).
  * Uses the real `pi` with --no-session unless PSG_CONSOLE_KEEP_SESSION=1.
  */
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseConfig } from "../src/config.ts";
 import { createLogger } from "../src/log.ts";
 import { BindingSession, type ChatSink, type DialogButton } from "../src/session.ts";
+import { StateStore } from "../src/state.ts";
 
 const cwd = process.argv[2] ?? process.cwd();
 const config = parseConfig({
@@ -42,6 +46,7 @@ const sink: ChatSink = {
   uploadFile: async (path, opts) => say("upload", opts?.caption ? `${path} — ${opts.caption}` : path),
 };
 
+const log = createLogger({ console: true });
 const session = new BindingSession({
   key: "console",
   label: "console",
@@ -49,8 +54,10 @@ const session = new BindingSession({
   config,
   sink,
   onSessionFile: (f) => say("session", f ?? "(none)"),
+  // `!prompt` text goes to a throwaway state dir, never the live gateway's state.
+  bindingPrompts: new StateStore(mkdtempSync(join(tmpdir(), "psg-console-")), log),
   env: process.env,
-  log: createLogger({ console: true }),
+  log,
 });
 
 const rl = createInterface({ input: process.stdin });

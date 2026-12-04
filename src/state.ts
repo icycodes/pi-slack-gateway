@@ -2,8 +2,9 @@
  * Small persistent state (JSON, atomic rename):
  *  - channels bound at runtime with `!bind`
  *  - per-binding pointers: Slack channel to post into + pi session file to resume
+ *  - per-binding extra system prompts set with `!prompt` (text in `prompts/<key>.md`)
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Logger } from "./log.ts";
 
@@ -21,19 +22,37 @@ export interface DynamicBinding {
   boundAt: string;
 }
 
+/**
+ * Extra system prompt for one binding, set with `!prompt`. The text lives in
+ * `bindingPromptFile(key)`, not here, so pi gets a path in argv (argv is world-readable).
+ */
+export interface BindingPrompt {
+  setBy: string;
+  setAt: string;
+}
+
 interface StateFile {
   version: 1;
   channels: Record<string, DynamicBinding>;
   sessions: Record<string, SessionPointer>;
+  /** Keyed like `sessions`: the binding key (`dm:<userId>` / `ch:<channelId>`). */
+  bindingPrompts: Record<string, BindingPrompt>;
+}
+
+/** File name for a binding key: `ch:C123` → `ch_C123.md`. Never contains `/` or `..`. */
+export function bindingPromptFileName(key: string): string {
+  return `${key.replace(/[^A-Za-z0-9_-]/g, "_")}.md`;
 }
 
 export class StateStore {
   readonly path: string;
+  private readonly promptDir: string;
   private data: StateFile;
   private readonly log: Logger;
 
   constructor(stateDir: string, log: Logger) {
     this.path = join(stateDir, "state.json");
+    this.promptDir = join(stateDir, "prompts");
     this.log = log;
     this.data = this.read();
   }
@@ -41,10 +60,10 @@ export class StateStore {
   private read(): StateFile {
     try {
       const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<StateFile>;
-      return { version: 1, channels: parsed.channels ?? {}, sessions: parsed.sessions ?? {} };
+      return { version: 1, channels: parsed.channels ?? {}, sessions: parsed.sessions ?? {}, bindingPrompts: parsed.bindingPrompts ?? {} };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") this.log.warn("could not read state, starting empty", { path: this.path, error: e });
-      return { version: 1, channels: {}, sessions: {} };
+      return { version: 1, channels: {}, sessions: {}, bindingPrompts: {} };
     }
   }
 
@@ -61,6 +80,46 @@ export class StateStore {
 
   get sessions(): Readonly<Record<string, SessionPointer>> {
     return this.data.sessions;
+  }
+
+  get bindingPrompts(): Readonly<Record<string, BindingPrompt>> {
+    return this.data.bindingPrompts;
+  }
+
+  /** Path of the binding's extra system prompt, or undefined when none is set. */
+  bindingPromptFile(key: string): string | undefined {
+    if (!this.data.bindingPrompts[key]) return undefined;
+    const file = join(this.promptDir, bindingPromptFileName(key));
+    return existsSync(file) ? file : undefined;
+  }
+
+  /** Current extra system prompt text for the binding, or undefined. */
+  bindingPromptText(key: string): string | undefined {
+    const file = this.bindingPromptFile(key);
+    return file ? readFileSync(file, "utf8") : undefined;
+  }
+
+  /** Write the binding's extra system prompt (mode 0600) and record it; returns the file path. */
+  setBindingPrompt(key: string, text: string, userId: string): string {
+    mkdirSync(this.promptDir, { recursive: true, mode: 0o700 });
+    const file = join(this.promptDir, bindingPromptFileName(key));
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, text, { mode: 0o600 });
+    renameSync(tmp, file);
+    this.data.bindingPrompts[key] = { setBy: userId, setAt: new Date().toISOString() };
+    this.write();
+    return file;
+  }
+
+  /** Remove the binding's extra system prompt. Returns false when none was set. */
+  clearBindingPrompt(key: string): boolean {
+    const had = this.data.bindingPrompts[key] !== undefined;
+    rmSync(join(this.promptDir, bindingPromptFileName(key)), { force: true });
+    if (had) {
+      delete this.data.bindingPrompts[key];
+      this.write();
+    }
+    return had;
   }
 
   bindChannel(channelId: string, cwd: string, userId: string): void {

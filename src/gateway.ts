@@ -123,6 +123,7 @@ export class Gateway {
       sink: this.opts.platform.sinkFor(channelId),
       sessionFile: pointer?.channelId === channelId ? pointer.sessionFile : undefined,
       onSessionFile: (sessionFile) => state.setSession(key, { channelId, sessionFile }),
+      bindingPrompts: state,
       env: this.opts.env,
       log: this.log,
     });
